@@ -91,14 +91,18 @@ def build_router(database: Database, settings: Settings, bot_id: int) -> Router:
         discovered_title = await database.get_setting("last_discovered_channel_title") or "—"
         paused = await database.get_setting("paused") != "false"
         queue_size = await database.queue_count()
+        toy_queue_size = await database.queue_count("toy")
+        mo_queue_size = await database.queue_count("mo")
         upcoming = next_slot(datetime.now(UTC), schedule)
         hard_lock = "включена" if settings.posting_enabled else "ВЫКЛЮЧЕНА (discovery)"
         await message.answer(
             "Статус бота\n"
             f"Публикация на сервере: {hard_lock}\n"
             f"Очередь: {queue_size}\n"
+            f"Его Игрушка: {toy_queue_size}; Таверна МО: {mo_queue_size}\n"
             f"Пауза: {'да' if paused else 'нет'}\n"
             f"Целевой chat_id: {target_chat_id or 'не задан'}\n"
+            f"Таверна МО chat_id: {settings.mo_chat_id or 'не задан'}\n"
             f"Последний обнаруженный канал: {escape(discovered_title)} "
             f"({discovered_id or 'не обнаружен'})\n"
             f"Расписание: {schedule.start.strftime('%H:%M')}–{schedule.end.strftime('%H:%M')}, "
@@ -178,8 +182,9 @@ def build_router(database: Database, settings: Settings, bot_id: int) -> Router:
             return
         lines = ["Первые элементы очереди:"]
         for item in items:
+            channel = "Таверна МО" if item["destination"] == "mo" else "Его Игрушка"
             lines.append(
-                f"#{item['id']} — {item['kinds']}, файлов: {item['media_count']}, "
+                f"#{item['id']} [{channel}] — {item['kinds']}, файлов: {item['media_count']}, "
                 f"попыток: {item['attempts']}"
             )
         await message.answer("\n".join(lines))

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
-from aiogram.filters import Command
+from aiogram.filters import Command, CommandObject
 from aiogram.types import (
     CallbackQuery,
     ForceReply,
@@ -22,6 +22,48 @@ from reposter_bot.database import Database, MediaRecord, Suggestion
 from reposter_bot.filters import BotIdFilter
 
 logger = logging.getLogger(__name__)
+
+
+def source_from_start(args: str | None) -> str:
+    return "mo" if args == "mo" else "toy"
+
+
+def channel_name(destination: str) -> str:
+    return "Таверна МО" if destination == "mo" else "Его Игрушка"
+
+
+def channel_link(settings: Settings, destination: str) -> str:
+    url = settings.mo_channel_url if destination == "mo" else settings.join_url
+    return f'<a href="{escape(url, quote=True)}">{channel_name(destination)}</a>'
+
+
+def approval_text(settings: Settings, suggestion_id: int, destination: str) -> str:
+    return (
+        f"✅ Ваше предложение #{suggestion_id} одобрено и добавлено в очередь.\n"
+        f"Пост будет размещён в канале «{channel_link(settings, destination)}»."
+    )
+
+
+def destination_keyboard(suggestion_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ Его Игрушка", callback_data=f"suggest:publish:toy:{suggestion_id}"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="✅ Таверна МО", callback_data=f"suggest:publish:mo:{suggestion_id}"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="❌ Decline", callback_data=f"suggest:decline:{suggestion_id}"
+                )
+            ],
+        ]
+    )
 
 
 def cleanup_downloads(downloaded: list[MediaRecord], target_dir: Path) -> None:
@@ -71,7 +113,8 @@ def review_text(suggestion: Suggestion) -> str:
     return (
         f"Предложение #{suggestion.id}\n"
         f'<a href="tg://user?id={suggestion.submitter_user_id}">{author}</a>{username}\n'
-        f"User ID: <code>{suggestion.submitter_user_id}</code>"
+        f"User ID: <code>{suggestion.submitter_user_id}</code>\n"
+        f"Источник обращения: {channel_name(suggestion.source_channel)}"
     )
 
 
@@ -145,12 +188,24 @@ def build_suggestion_router(database: Database, settings: Settings, bot_id: int)
     router.message.filter(BotIdFilter(bot_id))
     router.callback_query.filter(BotIdFilter(bot_id))
 
+    @router.channel_post(BotIdFilter(bot_id), F.chat.id == settings.mo_chat_id)
+    @router.edited_channel_post(BotIdFilter(bot_id), F.chat.id == settings.mo_chat_id)
+    async def archive_mo_post(message: Message) -> None:
+        await database.save_channel_message(
+            message.chat.id, message.message_id, message.model_dump_json(exclude_none=True)
+        )
+
     @router.message(Command("start"), F.chat.type == "private")
-    async def start(message: Message) -> None:
+    async def start(message: Message, command: CommandObject) -> None:
+        if message.from_user:
+            # Every /start resets attribution, including a plain start after /start mo.
+            await database.set_setting(
+                f"suggestion_source:{message.from_user.id}", source_from_start(command.args)
+            )
         if message.from_user and message.from_user.id == settings.suggestion_admin_id:
             await message.answer(
                 "Вы администратор предложки. Новые материалы появятся здесь с кнопками "
-                "✅ Approve и ❌ Decline."
+                "✅ Approve (с выбором канала) и ❌ Decline."
             )
             return
         await message.answer(
@@ -162,8 +217,34 @@ def build_suggestion_router(database: Database, settings: Settings, bot_id: int)
         F.from_user.id == settings.suggestion_admin_id,
         F.data.startswith("suggest:approve:"),
     )
-    async def approve(callback: CallbackQuery, bot: Bot) -> None:
+    async def choose_destination(callback: CallbackQuery, bot: Bot) -> None:
         suggestion_id = int((callback.data or "").rsplit(":", maxsplit=1)[-1])
+        suggestion = await database.get_suggestion(suggestion_id)
+        if suggestion is None or suggestion.status != "pending":
+            await callback.answer("Это предложение уже обработано.", show_alert=True)
+            return
+        await callback.answer("Выберите канал публикации")
+        if suggestion.review_message_id:
+            await bot.edit_message_text(
+                chat_id=settings.suggestion_admin_id,
+                message_id=suggestion.review_message_id,
+                text=f"{review_text(suggestion)}\n\nКуда опубликовать?",
+                reply_markup=destination_keyboard(suggestion.id),
+            )
+
+    @router.callback_query(
+        F.from_user.id == settings.suggestion_admin_id,
+        F.data.startswith("suggest:publish:"),
+    )
+    async def approve(callback: CallbackQuery, bot: Bot) -> None:
+        parts = (callback.data or "").split(":")
+        if len(parts) != 4 or parts[2] not in {"toy", "mo"} or not parts[3].isdigit():
+            await callback.answer("Неизвестный канал.", show_alert=True)
+            return
+        destination, suggestion_id = parts[2], int(parts[3])
+        if destination == "mo" and settings.mo_chat_id is None:
+            await callback.answer("Канал Таверна МО пока не настроен.", show_alert=True)
+            return
         if not await database.begin_suggestion_approval(suggestion_id):
             await callback.answer("Это предложение уже обработано.", show_alert=True)
             return
@@ -171,17 +252,19 @@ def build_suggestion_router(database: Database, settings: Settings, bot_id: int)
         suggestion = await database.get_suggestion(suggestion_id)
         if suggestion is None:
             return
-        if suggestion.review_message_id:
-            await bot.edit_message_reply_markup(
-                chat_id=settings.suggestion_admin_id,
-                message_id=suggestion.review_message_id,
-                reply_markup=None,
-            )
         try:
+            if suggestion.review_message_id:
+                await bot.edit_message_reply_markup(
+                    chat_id=settings.suggestion_admin_id,
+                    message_id=suggestion.review_message_id,
+                    reply_markup=None,
+                )
             local_media = await download_suggestion_media(
                 bot, suggestion, settings.suggestion_media_path
             )
-            queue_item_id = await database.enqueue_approved_suggestion(suggestion.id, local_media)
+            queue_item_id = await database.enqueue_approved_suggestion(
+                suggestion.id, local_media, destination
+            )
         except Exception as exc:
             logger.exception("Failed to approve suggestion %s", suggestion.id)
             await database.reset_suggestion_pending(suggestion.id)
@@ -189,7 +272,7 @@ def build_suggestion_router(database: Database, settings: Settings, bot_id: int)
                 await bot.edit_message_reply_markup(
                     chat_id=settings.suggestion_admin_id,
                     message_id=suggestion.review_message_id,
-                    reply_markup=review_keyboard(suggestion.id),
+                    reply_markup=destination_keyboard(suggestion.id),
                 )
             await bot.send_message(
                 settings.suggestion_admin_id,
@@ -201,12 +284,18 @@ def build_suggestion_router(database: Database, settings: Settings, bot_id: int)
             await bot.edit_message_text(
                 chat_id=settings.suggestion_admin_id,
                 message_id=suggestion.review_message_id,
-                text=f"✅ Approved #{suggestion.id}\nДобавлено в очередь: #{queue_item_id}",
+                text=(
+                    f"✅ Approved #{suggestion.id}\n"
+                    f"Канал: {channel_link(settings, destination)}\n"
+                    f"Источник обращения: {channel_name(suggestion.source_channel)}\n"
+                    f"Добавлено в очередь: #{queue_item_id}"
+                ),
             )
         try:
             await bot.send_message(
                 suggestion.submitter_chat_id,
-                f"✅ Ваше предложение #{suggestion.id} одобрено и добавлено в очередь.",
+                approval_text(settings, suggestion.id, destination),
+                disable_web_page_preview=True,
             )
         except (TelegramBadRequest, TelegramForbiddenError):
             logger.info("Submitter blocked the bot for suggestion %s", suggestion.id)

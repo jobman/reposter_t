@@ -74,7 +74,10 @@ async def scheduler_worker(
     publisher: Publisher,
     *,
     now_factory: Callable[[], datetime] | None = None,
+    destination: str = "toy",
 ) -> None:
+    if destination not in {"toy", "mo"}:
+        raise ValueError("Unknown destination")
     now_factory = now_factory or (lambda: datetime.now(UTC))
     while True:
         try:
@@ -84,20 +87,28 @@ async def scheduler_worker(
             if await database.get_setting("paused") != "false":
                 await asyncio.sleep(15)
                 continue
-            target_chat_id = await resolve_target_chat_id(database, settings)
-            if target_chat_id is None or await database.queue_count() == 0:
+            target_chat_id = (
+                settings.mo_chat_id
+                if destination == "mo"
+                else await resolve_target_chat_id(database, settings)
+            )
+            if target_chat_id is None or await database.queue_count(destination) == 0:
                 await asyncio.sleep(15)
                 continue
 
             schedule = await runtime_schedule(database, settings)
             slot = active_slot(now_factory(), schedule)
-            if slot is None or not await database.claim_slot(slot.key, slot.starts_at):
+            if slot is None:
+                await asyncio.sleep(15)
+                continue
+            slot_key = slot.key if destination == "toy" else f"mo:{slot.key}"
+            if not await database.claim_slot(slot_key, slot.starts_at):
                 await asyncio.sleep(15)
                 continue
 
-            item = await database.claim_next_item()
+            item = await database.claim_next_item(destination)
             if item is None:
-                await database.finish_slot(slot.key, "failed", None, "Queue became empty")
+                await database.finish_slot(slot_key, "failed", None, "Queue became empty")
                 await asyncio.sleep(15)
                 continue
 
@@ -106,10 +117,10 @@ async def scheduler_worker(
             except Exception as exc:
                 logger.exception("Publication failed for queue item %s", item.id)
                 await database.mark_publish_failed(item.id, str(exc))
-                await database.finish_slot(slot.key, "failed", item.id, str(exc))
+                await database.finish_slot(slot_key, "failed", item.id, str(exc))
             else:
                 await database.mark_published(item.id)
-                await database.finish_slot(slot.key, "published", item.id)
+                await database.finish_slot(slot_key, "published", item.id)
                 for published_message in published_messages:
                     await database.save_channel_message(
                         published_message.chat.id,

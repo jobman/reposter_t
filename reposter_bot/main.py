@@ -42,7 +42,7 @@ async def main() -> None:
         bot,
         settings.join_url,
         settings.link_text,
-        settings.suggestion_bot_url,
+        f"{settings.suggestion_bot_url}?start=toy",
         settings.suggestion_link_text,
     )
 
@@ -87,6 +87,20 @@ async def main() -> None:
         ),
     ]
     if suggestion_bot is not None:
+        if settings.mo_chat_id is not None:
+            mo_publisher = Publisher(
+                suggestion_bot,
+                settings.mo_channel_url,
+                "Таверна МО",
+                f"{settings.suggestion_bot_url}?start=mo",
+                settings.suggestion_link_text,
+            )
+            workers.append(
+                asyncio.create_task(
+                    scheduler_worker(database, settings, mo_publisher, destination="mo"),
+                    name="mo-scheduler-worker",
+                )
+            )
         workers.append(
             asyncio.create_task(
                 suggestion_review_worker(database, settings, suggestion_bot),

@@ -23,6 +23,7 @@ class QueueItem:
     attempts: int
     is_suggestion: bool = False
     text_content: str | None = None
+    destination: str = "toy"
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +40,7 @@ class Suggestion:
     reason_prompt_message_id: int | None
     media: tuple[MediaRecord, ...]
     source_message_ids: tuple[int, ...]
+    source_channel: str = "toy"
 
 
 def utc_now_text() -> str:
@@ -163,6 +165,9 @@ class Database:
         )
         await self._ensure_column("queue_items", "is_suggestion", "INTEGER NOT NULL DEFAULT 0")
         await self._ensure_column("queue_items", "text_content", "TEXT")
+        await self._ensure_column("queue_items", "destination", "TEXT NOT NULL DEFAULT 'toy'")
+        await self._ensure_column("suggestions", "source_channel", "TEXT NOT NULL DEFAULT 'toy'")
+        await self._ensure_column("suggestions", "destination", "TEXT")
         await self._ensure_column("queue_media", "local_path", "TEXT")
         await self.connection.execute(
             "UPDATE queue_items SET status = 'queued' WHERE status = 'publishing'"
@@ -353,9 +358,11 @@ class Database:
             await connection.commit()
             return finalized
 
-    async def queue_count(self) -> int:
+    async def queue_count(self, destination: str | None = None) -> int:
         cursor = await self._connection().execute(
-            "SELECT COUNT(*) AS count FROM queue_items WHERE status = 'queued'"
+            "SELECT COUNT(*) AS count FROM queue_items WHERE status = 'queued' "
+            "AND (? IS NULL OR destination = ?)",
+            (destination, destination),
         )
         row = await cursor.fetchone()
         await cursor.close()
@@ -364,7 +371,7 @@ class Database:
     async def list_queue(self, limit: int = 20) -> list[dict[str, object]]:
         cursor = await self._connection().execute(
             """
-            SELECT qi.id, qi.created_at, qi.attempts, COUNT(qm.id) AS media_count,
+            SELECT qi.id, qi.created_at, qi.attempts, qi.destination, COUNT(qm.id) AS media_count,
                    COALESCE(GROUP_CONCAT(DISTINCT qm.kind), 'text') AS kinds
             FROM queue_items qi
             LEFT JOIN queue_media qm ON qm.item_id = qi.id
@@ -406,8 +413,9 @@ class Database:
                 INSERT INTO suggestions(
                     submitter_user_id, submitter_chat_id, submitter_username,
                     submitter_name, source_message_id, source_text, status,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                    created_at, updated_at, source_channel
+                ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?,
+                    COALESCE((SELECT value FROM settings WHERE key = ?), 'toy'))
                 """,
                 (
                     submitter_user_id,
@@ -418,6 +426,7 @@ class Database:
                     source_text,
                     now,
                     now,
+                    f"suggestion_source:{submitter_user_id}",
                 ),
             )
             suggestion_id = int(cursor.lastrowid)
@@ -464,8 +473,9 @@ class Database:
                     INSERT INTO suggestions(
                         submitter_user_id, submitter_chat_id, submitter_username,
                         submitter_name, source_message_id, source_text, media_group_id,
-                        status, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'collecting', ?, ?)
+                        status, created_at, updated_at, source_channel
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'collecting', ?, ?,
+                        COALESCE((SELECT value FROM settings WHERE key = ?), 'toy'))
                     """,
                     (
                         submitter_user_id,
@@ -477,6 +487,7 @@ class Database:
                         media_group_id,
                         now,
                         now,
+                        f"suggestion_source:{submitter_user_id}",
                     ),
                 )
                 suggestion_id = int(cursor.lastrowid)
@@ -575,6 +586,7 @@ class Database:
             ),
             source_message_ids=tuple(int(media["source_message_id"]) for media in media_rows)
             or (int(row["source_message_id"]),),
+            source_channel=str(row["source_channel"]),
         )
 
     async def set_suggestion_review_message(
@@ -647,8 +659,10 @@ class Database:
             return cursor.rowcount == 1
 
     async def enqueue_approved_suggestion(
-        self, suggestion_id: int, local_media: tuple[MediaRecord, ...]
+        self, suggestion_id: int, local_media: tuple[MediaRecord, ...], destination: str = "toy"
     ) -> int:
+        if destination not in {"toy", "mo"}:
+            raise ValueError("Unknown destination")
         async with self._write_lock:
             connection = self._connection()
             cursor = await connection.execute(
@@ -668,14 +682,15 @@ class Database:
                 """
                 INSERT INTO queue_items(
                     source_chat_id, source_message_id, media_group_id, created_at,
-                    status, is_suggestion, text_content
-                ) VALUES (0, ?, ?, ?, 'queued', 1, ?)
+                    status, is_suggestion, text_content, destination
+                ) VALUES (0, ?, ?, ?, 'queued', 1, ?, ?)
                 """,
                 (
                     suggestion_id,
                     f"suggestion:{suggestion_id}",
                     utc_now_text(),
                     text_content,
+                    destination,
                 ),
             )
             queue_item_id = int(queue_cursor.lastrowid)
@@ -698,19 +713,22 @@ class Database:
                     ],
                 )
             await connection.execute(
-                "UPDATE suggestions SET status = 'approved', queue_item_id = ?, updated_at = ? "
+                "UPDATE suggestions SET status = 'approved', queue_item_id = ?, updated_at = ?, "
+                "destination = ? "
                 "WHERE id = ?",
-                (queue_item_id, utc_now_text(), suggestion_id),
+                (queue_item_id, utc_now_text(), destination, suggestion_id),
             )
             await connection.commit()
             return queue_item_id
 
-    async def claim_next_item(self) -> QueueItem | None:
+    async def claim_next_item(self, destination: str = "toy") -> QueueItem | None:
         async with self._write_lock:
             connection = self._connection()
             cursor = await connection.execute(
-                "SELECT id, attempts, is_suggestion, text_content FROM queue_items "
-                "WHERE status = 'queued' ORDER BY is_suggestion DESC, id LIMIT 1"
+                "SELECT id, attempts, is_suggestion, text_content, destination FROM queue_items "
+                "WHERE status = 'queued' AND destination = ? "
+                "ORDER BY is_suggestion DESC, id LIMIT 1",
+                (destination,),
             )
             row = await cursor.fetchone()
             await cursor.close()
@@ -737,6 +755,7 @@ class Database:
                 attempts=int(row["attempts"]),
                 is_suggestion=bool(row["is_suggestion"]),
                 text_content=str(row["text_content"]) if row["text_content"] else None,
+                destination=str(row["destination"]),
                 media=tuple(
                     MediaRecord(
                         kind=str(media["kind"]),

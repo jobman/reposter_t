@@ -53,6 +53,8 @@ class Settings:
     database_path: Path
     admin_user_ids: frozenset[int]
     log_level: str
+    mo_chat_id: int | None = None
+    mo_channel_url: str = "https://t.me/tavern_of_mo"
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -68,6 +70,13 @@ class Settings:
 
         target_raw = os.getenv("TARGET_CHAT_ID", "").strip()
         target_chat_id = int(target_raw) if target_raw else None
+        mo_raw = os.getenv("MO_CHAT_ID", "").strip()
+        mo_chat_id = int(mo_raw) if mo_raw else None
+        if mo_chat_id is not None and (mo_chat_id >= 0 or mo_chat_id == target_chat_id):
+            raise ValueError("MO_CHAT_ID must be a distinct negative channel ID")
+        mo_channel_url = os.getenv("MO_CHANNEL_URL", "https://t.me/tavern_of_mo").strip()
+        if not mo_channel_url.startswith("https://t.me/"):
+            raise ValueError("MO_CHANNEL_URL must be a Telegram HTTPS URL")
         posts_per_window = int(os.getenv("POSTS_PER_WINDOW", "10"))
         if not 1 <= posts_per_window <= 100:
             raise ValueError("POSTS_PER_WINDOW must be between 1 and 100")
@@ -96,6 +105,8 @@ class Settings:
                 os.getenv("POSTING_ENABLED", "false"), name="POSTING_ENABLED"
             ),
             target_chat_id=target_chat_id,
+            mo_chat_id=mo_chat_id,
+            mo_channel_url=mo_channel_url,
             join_url=join_url,
             link_text=link_text,
             suggestion_bot_url=suggestion_bot_url,
