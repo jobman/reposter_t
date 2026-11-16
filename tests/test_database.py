@@ -1,3 +1,4 @@
+import asyncio
 import sqlite3
 from datetime import UTC, datetime, timedelta
 
@@ -292,5 +293,98 @@ async def test_reopen_migrates_old_suggestions_without_changing_queue(tmp_path) 
         item = await database.claim_next_item("toy")
         assert item.id == item_id and item.destination == "toy"
         assert await database.claim_next_item("mo") is None
+    finally:
+        await database.close()
+
+
+@pytest.mark.asyncio
+async def test_regular_queue_is_random_not_fifo_and_does_not_repeat(tmp_path) -> None:
+    database = Database(tmp_path / "queue.sqlite3")
+    await database.open()
+    try:
+        ids = [(await database.add_single(1, i, "photo", str(i)))[0] for i in range(3)]
+        # Controlled SQLite random() makes this test deterministic, never probabilistic.
+        values = iter([30, 20, 10])
+        await database._connection().create_function("random", 0, lambda: next(values))
+        last = await database.claim_next_item()
+        assert last.id == ids[2]
+        await database.mark_published(last.id)
+        values = iter([20, 10])
+        middle = await database.claim_next_item()
+        assert middle.id == ids[1]
+        values = iter([1])
+        first = await database.claim_next_item()
+        assert first.id == ids[0]
+        assert await database.claim_next_item() is None
+    finally:
+        await database.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("destination", ["toy", "mo"])
+async def test_suggestions_remain_fifo_and_precede_all_random_items(tmp_path, destination):
+    database = Database(tmp_path / "queue.sqlite3")
+    await database.open()
+    try:
+        for i in range(3):
+            await database.add_single(1, i, "photo", str(i))
+        queued = []
+        for i in range(2):
+            suggestion_id = await database.create_suggestion(
+                submitter_user_id=42,
+                submitter_chat_id=42,
+                submitter_username=None,
+                submitter_name="Author",
+                source_message_id=100 + i,
+                source_text="Text",
+                media=None,
+            )
+            await database.begin_suggestion_approval(suggestion_id)
+            queued.append(
+                await database.enqueue_approved_suggestion(suggestion_id, (), destination)
+            )
+        # Even an extreme negative random value cannot outrank a suggestion.
+        await database._connection().create_function("random", 0, lambda: -(2**63))
+        for expected_id in queued:
+            item = await database.claim_next_item(destination)
+            assert item.id == expected_id and item.is_suggestion
+        if destination == "mo":
+            assert await database.claim_next_item("mo") is None
+            assert await database.queue_count("toy") == 3
+        else:
+            assert not (await database.claim_next_item()).is_suggestion
+    finally:
+        await database.close()
+
+
+@pytest.mark.asyncio
+async def test_reply_claim_is_atomic_and_survives_restart(tmp_path):
+    database = Database(tmp_path / "queue.sqlite3")
+    await database.open()
+    try:
+        suggestion_id = await database.create_suggestion(
+            submitter_user_id=42,
+            submitter_chat_id=42,
+            submitter_username=None,
+            submitter_name="Author",
+            source_message_id=100,
+            source_text="Text",
+            media=None,
+        )
+        await database.create_reply_prompt(suggestion_id, 555)
+        await database.close()
+        await database.open()
+        assert (await database.get_reply_prompt(555)).suggestion_id == suggestion_id
+        claims = await asyncio.gather(
+            database.claim_reply_prompt(555, 1001), database.claim_reply_prompt(555, 1002)
+        )
+        assert sum(claims) == 1
+        await database.finish_reply_prompt(555, "sent", 777)
+        await database.close()
+        await database.open()
+        assert (await database.get_reply_prompt(555)).status == "sent"
+        assert not await database.claim_reply_prompt(555, 1003)
+        assert (await database.get_suggestion(suggestion_id)).status == "pending"
+        assert await database.queue_count() == 0
     finally:
         await database.close()

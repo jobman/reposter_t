@@ -7,7 +7,13 @@ from html import escape
 from pathlib import Path
 
 from aiogram import Bot, F, Router
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.exceptions import (
+    TelegramAPIError,
+    TelegramBadRequest,
+    TelegramForbiddenError,
+    TelegramNetworkError,
+    TelegramServerError,
+)
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (
     CallbackQuery,
@@ -62,8 +68,17 @@ def destination_keyboard(suggestion_id: int) -> InlineKeyboardMarkup:
                     text="❌ Decline", callback_data=f"suggest:decline:{suggestion_id}"
                 )
             ],
+            [reply_button(suggestion_id)],
         ]
     )
+
+
+def reply_button(suggestion_id: int) -> InlineKeyboardButton:
+    return InlineKeyboardButton(text="💬 Ответить", callback_data=f"suggest:reply:{suggestion_id}")
+
+
+def reply_keyboard(suggestion_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[reply_button(suggestion_id)]])
 
 
 def cleanup_downloads(downloaded: list[MediaRecord], target_dir: Path) -> None:
@@ -86,7 +101,8 @@ def review_keyboard(suggestion_id: int) -> InlineKeyboardMarkup:
                 InlineKeyboardButton(
                     text="❌ Decline", callback_data=f"suggest:decline:{suggestion_id}"
                 ),
-            ]
+            ],
+            [reply_button(suggestion_id)],
         ]
     )
 
@@ -205,13 +221,112 @@ def build_suggestion_router(database: Database, settings: Settings, bot_id: int)
         if message.from_user and message.from_user.id == settings.suggestion_admin_id:
             await message.answer(
                 "Вы администратор предложки. Новые материалы появятся здесь с кнопками "
-                "✅ Approve (с выбором канала) и ❌ Decline."
+                "✅ Approve (с выбором канала), ❌ Decline и 💬 Ответить. "
+                "Для старых предложений: /reply ID."
             )
             return
         await message.answer(
             "Отправьте сюда текст, фото, видео, GIF или альбом. "
             "После проверки администратором материал может попасть в канал."
         )
+
+    async def prompt_for_reply(bot: Bot, suggestion: Suggestion) -> None:
+        prompt = await bot.send_message(
+            settings.suggestion_admin_id,
+            f"💬 Ответ автору предложения #{suggestion.id}: "
+            f"{escape(suggestion.submitter_name)}.\n"
+            "Ответьте на это сообщение текстом — бот отправит его пользователю. "
+            "Статус предложения не изменится. Для отмены ответьте /cancel.",
+            reply_markup=ForceReply(selective=True, input_field_placeholder="Ответ пользователю"),
+        )
+        await database.create_reply_prompt(suggestion.id, prompt.message_id)
+
+    @router.callback_query(
+        F.from_user.id == settings.suggestion_admin_id,
+        F.message.chat.id == settings.suggestion_admin_id,
+        F.data.startswith("suggest:reply:"),
+    )
+    async def reply_to_author(callback: CallbackQuery, bot: Bot) -> None:
+        raw_id = (callback.data or "").rsplit(":", maxsplit=1)[-1]
+        suggestion = await database.get_suggestion(int(raw_id)) if raw_id.isdigit() else None
+        if suggestion is None:
+            await callback.answer("Предложение не найдено.", show_alert=True)
+            return
+        await callback.answer()
+        await prompt_for_reply(bot, suggestion)
+
+    @router.message(
+        Command("reply"),
+        F.from_user.id == settings.suggestion_admin_id,
+        F.chat.id == settings.suggestion_admin_id,
+    )
+    async def reply_command(message: Message, command: CommandObject, bot: Bot) -> None:
+        raw_id = (command.args or "").strip()
+        if not raw_id.isdigit():
+            await message.answer("Формат: /reply ID предложения")
+            return
+        suggestion = await database.get_suggestion(int(raw_id))
+        if suggestion is None:
+            await message.answer("Предложение не найдено.")
+            return
+        await prompt_for_reply(bot, suggestion)
+
+    async def deliver_admin_reply(message: Message, bot: Bot, prompt_id: int) -> bool:
+        prompt = await database.get_reply_prompt(prompt_id)
+        if prompt is None:
+            return False
+        if prompt.status != "pending":
+            await message.answer(
+                "Этот запрос ответа уже использован или отправка ещё не подтверждена. "
+                "Повторно сообщение не отправляю. Для нового ответа нажмите 💬 Ответить."
+            )
+            return True
+        suggestion = await database.get_suggestion(prompt.suggestion_id)
+        if suggestion is None:
+            await message.answer("Предложение не найдено.")
+            return True
+        text = (message.text or "").strip()
+        if not text:
+            await message.answer("Ответ не может быть пустым.")
+            return True
+        outgoing = f"💬 Ответ администратора по предложению #{suggestion.id}:\n\n{text}"
+        if len(outgoing.encode("utf-16-le")) // 2 > 4096:
+            await message.answer(
+                "Ответ слишком длинный. Сократите текст и ответьте на тот же запрос."
+            )
+            return True
+        if not await database.claim_reply_prompt(prompt_id, message.message_id):
+            await message.answer("Этот ответ уже обрабатывается; повторно не отправляю.")
+            return True
+        if text == "/cancel":
+            await database.finish_reply_prompt(prompt_id, "cancelled")
+            await message.answer("Отправка ответа отменена. Статус предложения не изменён.")
+            return True
+        try:
+            delivered = await bot.send_message(
+                suggestion.submitter_chat_id,
+                outgoing,
+                parse_mode=None,
+                disable_web_page_preview=True,
+            )
+        except (TelegramNetworkError, TelegramServerError, TimeoutError):
+            await database.finish_reply_prompt(prompt_id, "unknown")
+            logger.warning("Unconfirmed reply delivery for suggestion %s", suggestion.id)
+            await message.answer(
+                "Telegram не подтвердил доставку ответа. Он мог быть отправлен, "
+                "поэтому автоматически не повторяю. Статус предложения не изменён."
+            )
+            return True
+        except TelegramAPIError:
+            await database.finish_reply_prompt(prompt_id, "pending")
+            await message.answer(
+                "Telegram отклонил отправку ответа (возможно, пользователь заблокировал бота). "
+                "Статус предложения не изменён. Можно повторить ответ на тот же запрос."
+            )
+            return True
+        await database.finish_reply_prompt(prompt_id, "sent", delivered.message_id)
+        await message.answer(f"✅ Ответ автору предложения #{suggestion.id} отправлен.")
+        return True
 
     @router.callback_query(
         F.from_user.id == settings.suggestion_admin_id,
@@ -290,6 +405,7 @@ def build_suggestion_router(database: Database, settings: Settings, bot_id: int)
                     f"Источник обращения: {channel_name(suggestion.source_channel)}\n"
                     f"Добавлено в очередь: #{queue_item_id}"
                 ),
+                reply_markup=reply_keyboard(suggestion.id),
             )
         try:
             await bot.send_message(
@@ -328,15 +444,18 @@ def build_suggestion_router(database: Database, settings: Settings, bot_id: int)
 
     @router.message(
         F.from_user.id == settings.suggestion_admin_id,
+        F.chat.id == settings.suggestion_admin_id,
         F.reply_to_message,
         F.text,
     )
-    async def decline_reason(message: Message, bot: Bot) -> None:
+    async def admin_reply(message: Message, bot: Bot) -> None:
         if message.reply_to_message is None or message.text is None:
+            return
+        if await deliver_admin_reply(message, bot, message.reply_to_message.message_id):
             return
         suggestion = await database.suggestion_awaiting_prompt(message.reply_to_message.message_id)
         if suggestion is None:
-            await message.answer("Не найдено предложение, ожидающее эту причину.")
+            await message.answer("Запрос не найден. Используйте 💬 Ответить или ❌ Decline.")
             return
         reason = message.text.strip()
         if not reason:
@@ -350,6 +469,7 @@ def build_suggestion_router(database: Database, settings: Settings, bot_id: int)
                 chat_id=settings.suggestion_admin_id,
                 message_id=suggestion.review_message_id,
                 text=f"❌ Declined #{suggestion.id}\nПричина: {escape(reason)}",
+                reply_markup=reply_keyboard(suggestion.id),
             )
         await message.answer(f"Причина для #{suggestion.id} сохранена.")
         try:
@@ -362,7 +482,10 @@ def build_suggestion_router(database: Database, settings: Settings, bot_id: int)
 
     @router.message(F.from_user.id == settings.suggestion_admin_id)
     async def admin_message(message: Message) -> None:
-        await message.answer("Для модерации используйте кнопки под предложениями.")
+        await message.answer(
+            "Используйте кнопки под предложениями. Для ответа пользователю — 💬 Ответить "
+            "или /reply ID, затем ответьте текстом на запрос бота."
+        )
 
     @router.message(F.chat.type == "private")
     async def submit(message: Message) -> None:

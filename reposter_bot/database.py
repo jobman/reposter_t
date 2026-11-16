@@ -43,6 +43,12 @@ class Suggestion:
     source_channel: str = "toy"
 
 
+@dataclass(frozen=True, slots=True)
+class ReplyPrompt:
+    suggestion_id: int
+    status: str
+
+
 def utc_now_text() -> str:
     return datetime.now(UTC).isoformat()
 
@@ -160,6 +166,17 @@ class Database:
                 kind TEXT NOT NULL,
                 file_id TEXT NOT NULL,
                 UNIQUE(suggestion_id, source_message_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS suggestion_reply_prompts (
+                prompt_message_id INTEGER PRIMARY KEY,
+                suggestion_id INTEGER NOT NULL REFERENCES suggestions(id),
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK(status IN ('pending', 'sending', 'sent', 'unknown', 'cancelled')),
+                admin_message_id INTEGER,
+                delivered_message_id INTEGER,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
             );
             """
         )
@@ -609,6 +626,49 @@ class Database:
             await self._connection().commit()
             return cursor.rowcount == 1
 
+    async def create_reply_prompt(self, suggestion_id: int, prompt_message_id: int) -> None:
+        async with self._write_lock:
+            now = utc_now_text()
+            await self._connection().execute(
+                "INSERT INTO suggestion_reply_prompts("
+                "prompt_message_id, suggestion_id, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                (prompt_message_id, suggestion_id, now, now),
+            )
+            await self._connection().commit()
+
+    async def get_reply_prompt(self, prompt_message_id: int) -> ReplyPrompt | None:
+        cursor = await self._connection().execute(
+            "SELECT suggestion_id, status FROM suggestion_reply_prompts "
+            "WHERE prompt_message_id = ?",
+            (prompt_message_id,),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        return ReplyPrompt(int(row["suggestion_id"]), str(row["status"])) if row else None
+
+    async def claim_reply_prompt(self, prompt_message_id: int, admin_message_id: int) -> bool:
+        async with self._write_lock:
+            cursor = await self._connection().execute(
+                "UPDATE suggestion_reply_prompts SET status = 'sending', admin_message_id = ?, "
+                "updated_at = ? WHERE prompt_message_id = ? AND status = 'pending'",
+                (admin_message_id, utc_now_text(), prompt_message_id),
+            )
+            await self._connection().commit()
+            return cursor.rowcount == 1
+
+    async def finish_reply_prompt(
+        self, prompt_message_id: int, status: str, delivered_message_id: int | None = None
+    ) -> None:
+        if status not in {"pending", "sent", "unknown", "cancelled"}:
+            raise ValueError("Invalid reply delivery status")
+        async with self._write_lock:
+            await self._connection().execute(
+                "UPDATE suggestion_reply_prompts SET status = ?, delivered_message_id = ?, "
+                "updated_at = ? WHERE prompt_message_id = ? AND status = 'sending'",
+                (status, delivered_message_id, utc_now_text(), prompt_message_id),
+            )
+            await self._connection().commit()
+
     async def reset_suggestion_pending(self, suggestion_id: int) -> None:
         async with self._write_lock:
             await self._connection().execute(
@@ -727,7 +787,8 @@ class Database:
             cursor = await connection.execute(
                 "SELECT id, attempts, is_suggestion, text_content, destination FROM queue_items "
                 "WHERE status = 'queued' AND destination = ? "
-                "ORDER BY is_suggestion DESC, id LIMIT 1",
+                "ORDER BY is_suggestion DESC, "
+                "CASE WHEN is_suggestion = 1 THEN id ELSE random() END LIMIT 1",
                 (destination,),
             )
             row = await cursor.fetchone()

@@ -7,7 +7,7 @@ import logging
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.types import BotCommand
+from aiogram.types import BotCommand, BotCommandScopeChat
 
 from reposter_bot.config import Settings
 from reposter_bot.database import Database
@@ -71,6 +71,13 @@ async def main() -> None:
         await suggestion_bot.delete_webhook(drop_pending_updates=False)
         await suggestion_bot.set_my_commands(
             [BotCommand(command="start", description="как отправить предложение")]
+        )
+        await suggestion_bot.set_my_commands(
+            [
+                BotCommand(command="start", description="как отправить предложение"),
+                BotCommand(command="reply", description="админу: ответ автору по ID предложения"),
+            ],
+            scope=BotCommandScopeChat(chat_id=settings.suggestion_admin_id),
         )
         suggestion_identity = await suggestion_bot.get_me()
         polling_bots.append(suggestion_bot)
