@@ -322,11 +322,11 @@ async def test_regular_queue_is_random_not_fifo_and_does_not_repeat(tmp_path) ->
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("destination", ["toy", "mo"])
-async def test_suggestions_remain_fifo_and_precede_all_random_items(tmp_path, destination):
+async def test_suggestions_remain_fifo_with_five_regular_posts_between(tmp_path, destination):
     database = Database(tmp_path / "queue.sqlite3")
     await database.open()
     try:
-        for i in range(3):
+        for i in range(6):
             await database.add_single(1, i, "photo", str(i))
         queued = []
         for i in range(2):
@@ -343,14 +343,29 @@ async def test_suggestions_remain_fifo_and_precede_all_random_items(tmp_path, de
             queued.append(
                 await database.enqueue_approved_suggestion(suggestion_id, (), destination)
             )
-        # Even an extreme negative random value cannot outrank a suggestion.
+        # Extreme random values cannot override the preferred post type.
         await database._connection().create_function("random", 0, lambda: -(2**63))
-        for expected_id in queued:
-            item = await database.claim_next_item(destination)
-            assert item.id == expected_id and item.is_suggestion
+        first = await database.claim_next_item(destination)
+        assert first.id == queued[0] and first.is_suggestion
+        await database.mark_published(first.id)
+        if destination == "toy":
+            failed = await database.claim_next_item(destination)
+            assert not failed.is_suggestion
+            await database.mark_publish_failed(failed.id, "Temporary error")
+            for index in range(5):
+                item = await database.claim_next_item(destination)
+                assert not item.is_suggestion
+                await database.mark_published(item.id)
+                if index == 1:
+                    # The interval survives a service restart.
+                    await database.close()
+                    await database.open()
+        second = await database.claim_next_item(destination)
+        assert second.id == queued[1] and second.is_suggestion
+        await database.mark_published(second.id)
         if destination == "mo":
             assert await database.claim_next_item("mo") is None
-            assert await database.queue_count("toy") == 3
+            assert await database.queue_count("toy") == 6
         else:
             assert not (await database.claim_next_item()).is_suggestion
     finally:

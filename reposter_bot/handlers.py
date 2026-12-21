@@ -180,7 +180,7 @@ def build_router(database: Database, settings: Settings, bot_id: int) -> Router:
         if not items:
             await message.answer("Очередь пуста.")
             return
-        lines = ["Элементы очереди (предложка — первой, остальные — в случайном порядке):"]
+        lines = ["Элементы очереди (одна предложка через пять обычных постов):"]
         for item in items:
             channel = "Таверна МО" if item["destination"] == "mo" else "Его Игрушка"
             lines.append(

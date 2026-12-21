@@ -784,12 +784,22 @@ class Database:
     async def claim_next_item(self, destination: str = "toy") -> QueueItem | None:
         async with self._write_lock:
             connection = self._connection()
+            # Count only successful posts in this channel, including before a restart.
+            history = await connection.execute(
+                "SELECT is_suggestion FROM queue_items "
+                "WHERE status = 'published' AND destination = ? "
+                "ORDER BY published_at DESC, id DESC LIMIT 5",
+                (destination,),
+            )
+            recent_posts = await history.fetchall()
+            await history.close()
+            prefer_suggestion = not any(post["is_suggestion"] for post in recent_posts)
             cursor = await connection.execute(
                 "SELECT id, attempts, is_suggestion, text_content, destination FROM queue_items "
                 "WHERE status = 'queued' AND destination = ? "
-                "ORDER BY is_suggestion DESC, "
+                "ORDER BY (is_suggestion = ?) DESC, "
                 "CASE WHEN is_suggestion = 1 THEN id ELSE random() END LIMIT 1",
-                (destination,),
+                (destination, int(prefer_suggestion)),
             )
             row = await cursor.fetchone()
             await cursor.close()
