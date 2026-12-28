@@ -88,11 +88,25 @@ async def main() -> None:
             settings.suggestion_admin_id,
         )
 
+    suggestion_publisher = (
+        Publisher(
+            suggestion_bot,
+            settings.join_url,
+            settings.link_text,
+            f"{settings.suggestion_bot_url}?start=toy",
+            settings.suggestion_link_text,
+        )
+        if suggestion_bot is not None
+        else None
+    )
     workers = [
         asyncio.create_task(cache_worker(settings.database_path, bot), name="queue-media-worker"),
         asyncio.create_task(album_worker(database, bot), name="album-worker"),
         asyncio.create_task(
-            scheduler_worker(database, settings, publisher), name="scheduler-worker"
+            scheduler_worker(
+                database, settings, publisher, suggestion_publisher=suggestion_publisher
+            ),
+            name="scheduler-worker",
         ),
     ]
     if suggestion_bot is not None:

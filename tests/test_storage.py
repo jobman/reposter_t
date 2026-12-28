@@ -2,11 +2,14 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.methods import GetFile
 from aiogram.types import FSInputFile
 
-from reposter_bot.database import Database
+from reposter_bot.database import Database, MediaRecord
 from reposter_bot.publisher import Publisher
 from reposter_bot.storage import cache_media, cleanup_published, download_media
+from reposter_bot.suggestions import download_suggestion_media
 from reposter_bot.workers import cleanup_local_media
 
 
@@ -49,3 +52,21 @@ async def test_incomplete_download_is_never_published(tmp_path):
     with pytest.raises(ValueError, match="Incomplete"):
         await download_media(bot, "id", tmp_path, "1", "video")
     assert not list(tmp_path.iterdir())
+
+
+async def test_large_video_keeps_telegram_id_in_mixed_album(tmp_path):
+    bot = AsyncMock()
+    bot.get_file.side_effect = [
+        TelegramBadRequest(method=GetFile(file_id="large"), message="file is too big"),
+        SimpleNamespace(file_path="photos/file_0", file_size=4),
+    ]
+    bot.download_file.side_effect = lambda *args, destination, **kw: destination.write_bytes(
+        b"data"
+    )
+    suggestion = SimpleNamespace(
+        id=1, media=(MediaRecord("video", "large"), MediaRecord("photo", "small"))
+    )
+    media = await download_suggestion_media(bot, suggestion, tmp_path)
+    assert Publisher._media_value(media[0]) == "large"
+    assert isinstance(Publisher._media_value(media[1]), FSInputFile)
+    bot.download_file.assert_awaited_once()

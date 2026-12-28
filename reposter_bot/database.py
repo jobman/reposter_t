@@ -186,6 +186,7 @@ class Database:
         await self._ensure_column("suggestions", "source_channel", "TEXT NOT NULL DEFAULT 'toy'")
         await self._ensure_column("suggestions", "destination", "TEXT")
         await self._ensure_column("queue_media", "local_path", "TEXT")
+        await self._ensure_column("queue_media", "telegram_only", "INTEGER NOT NULL DEFAULT 0")
         await self.connection.execute(
             "UPDATE queue_items SET status = 'queued' WHERE status = 'publishing'"
         )

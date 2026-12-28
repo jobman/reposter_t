@@ -75,6 +75,7 @@ async def scheduler_worker(
     *,
     now_factory: Callable[[], datetime] | None = None,
     destination: str = "toy",
+    suggestion_publisher: Publisher | None = None,
 ) -> None:
     if destination not in {"toy", "mo"}:
         raise ValueError("Unknown destination")
@@ -113,7 +114,16 @@ async def scheduler_worker(
                 continue
 
             try:
-                published_messages = await publisher.publish(target_chat_id, item)
+                sender = publisher
+                if (
+                    destination == "toy"
+                    and item.is_suggestion
+                    and any(m.file_id for m in item.media)
+                ):
+                    if suggestion_publisher is None:
+                        raise ValueError("Suggestion bot unavailable")
+                    sender = suggestion_publisher
+                published_messages = await sender.publish(target_chat_id, item)
             except Exception as exc:
                 logger.exception("Publication failed for queue item %s", item.id)
                 await database.mark_publish_failed(item.id, str(exc))

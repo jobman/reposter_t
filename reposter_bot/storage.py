@@ -12,8 +12,17 @@ from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 logger = logging.getLogger(__name__)
 
 
+class FileTooLarge(ValueError):
+    pass
+
+
 async def download_media(bot: Bot, file_id: str, directory: Path, name: str, kind: str) -> Path:
-    file = await bot.get_file(file_id)
+    try:
+        file = await bot.get_file(file_id)
+    except TelegramBadRequest as exc:
+        if "file is too big" in exc.message.lower():
+            raise FileTooLarge("Telegram download limit exceeded") from exc
+        raise
     if not file.file_path:
         raise ValueError("Missing Telegram file path")
     suffix = Path(file.file_path).suffix
@@ -105,6 +114,7 @@ async def cache_queue(database_path: Path, bot: Bot) -> None:
                 "SELECT m.id, m.file_id, m.kind FROM queue_media m "
                 "JOIN queue_items q ON q.id = m.item_id "
                 "WHERE q.status = 'queued' AND q.is_suggestion = 0 AND m.local_path IS NULL "
+                "AND m.telegram_only = 0 "
                 "ORDER BY m.id DESC"
             ) as cursor:
                 rows = await cursor.fetchall()
@@ -121,6 +131,10 @@ async def cache_queue(database_path: Path, bot: Bot) -> None:
             for (media_id, _, _), result in zip(batch, results, strict=True):
                 if isinstance(result, TelegramRetryAfter):
                     delay = max(delay, result.retry_after)
+                elif isinstance(result, FileTooLarge):
+                    await connection.execute(
+                        "UPDATE queue_media SET telegram_only = 1 WHERE id = ?", (media_id,)
+                    )
                 elif isinstance(result, Exception):
                     # Never log URLs from download errors, as they contain the bot token.
                     logger.warning("Media %s: %s", media_id, type(result).__name__)

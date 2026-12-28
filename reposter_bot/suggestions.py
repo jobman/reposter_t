@@ -26,7 +26,8 @@ from aiogram.types import (
 from reposter_bot.config import Settings
 from reposter_bot.database import Database, MediaRecord, Suggestion
 from reposter_bot.filters import BotIdFilter
-from reposter_bot.storage import download_media
+from reposter_bot.storage import FileTooLarge, download_media
+from reposter_bot.workers import resolve_target_chat_id
 
 logger = logging.getLogger(__name__)
 
@@ -181,9 +182,13 @@ async def download_suggestion_media(
     downloaded: list[MediaRecord] = []
     try:
         for position, media in enumerate(suggestion.media):
-            destination = await download_media(
-                bot, media.file_id, target_dir, f"{position:02d}", media.kind
-            )
+            try:
+                destination = await download_media(
+                    bot, media.file_id, target_dir, f"{position:02d}", media.kind
+                )
+            except FileTooLarge:
+                downloaded.append(media)
+                continue
             downloaded.append(
                 MediaRecord(
                     kind=media.kind,
@@ -194,6 +199,8 @@ async def download_suggestion_media(
     except Exception:
         await asyncio.to_thread(cleanup_downloads, downloaded, target_dir)
         raise
+    if not any(media.local_path for media in downloaded):
+        await asyncio.to_thread(cleanup_downloads, [], target_dir)
     return tuple(downloaded)
 
 
@@ -365,6 +372,7 @@ def build_suggestion_router(database: Database, settings: Settings, bot_id: int)
         suggestion = await database.get_suggestion(suggestion_id)
         if suggestion is None:
             return
+        local_media: tuple[MediaRecord, ...] = ()
         try:
             if suggestion.review_message_id:
                 await bot.edit_message_reply_markup(
@@ -375,11 +383,31 @@ def build_suggestion_router(database: Database, settings: Settings, bot_id: int)
             local_media = await download_suggestion_media(
                 bot, suggestion, settings.suggestion_media_path
             )
+            if destination == "toy" and any(media.file_id for media in local_media):
+                target = await resolve_target_chat_id(database, settings)
+                try:
+                    member = await bot.get_chat_member(target, bot.id) if target else None
+                except (TelegramBadRequest, TelegramForbiddenError):
+                    member = None
+                if not getattr(member, "can_post_messages", False):
+                    raise ValueError(
+                        "Файл больше 20 МБ. Для прямого репоста в «Его Игрушка» "
+                        "добавьте бота предложки администратором с правом публикации "
+                        "и повторите одобрение."
+                    )
             queue_item_id = await database.enqueue_approved_suggestion(
                 suggestion.id, local_media, destination
             )
         except Exception as exc:
-            logger.exception("Failed to approve suggestion %s", suggestion.id)
+            logger.warning(
+                "Approval failed for suggestion %s: %s", suggestion.id, type(exc).__name__
+            )
+            if local_media:
+                await asyncio.to_thread(
+                    cleanup_downloads,
+                    list(local_media),
+                    settings.suggestion_media_path / str(suggestion.id),
+                )
             await database.reset_suggestion_pending(suggestion.id)
             if suggestion.review_message_id:
                 await bot.edit_message_reply_markup(
@@ -387,9 +415,12 @@ def build_suggestion_router(database: Database, settings: Settings, bot_id: int)
                     message_id=suggestion.review_message_id,
                     reply_markup=destination_keyboard(suggestion.id),
                 )
+            error = (
+                str(exc) if isinstance(exc, ValueError) else "Ошибка скачивания. Повторите попытку."
+            )
             await bot.send_message(
                 settings.suggestion_admin_id,
-                f"Не удалось добавить предложение #{suggestion.id}: {escape(str(exc))}",
+                f"Не удалось добавить предложение #{suggestion.id}: {escape(error)}",
             )
             return
 
