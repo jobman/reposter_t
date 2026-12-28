@@ -93,12 +93,15 @@ def build_router(database: Database, settings: Settings, bot_id: int) -> Router:
         queue_size = await database.queue_count()
         toy_queue_size = await database.queue_count("toy")
         mo_queue_size = await database.queue_count("mo")
+        total_files, saved_files = await database.media_counts()
         upcoming = next_slot(datetime.now(UTC), schedule)
         hard_lock = "включена" if settings.posting_enabled else "ВЫКЛЮЧЕНА (discovery)"
         await message.answer(
             "Статус бота\n"
             f"Публикация на сервере: {hard_lock}\n"
             f"Очередь: {queue_size}\n"
+            f"Медиа на диске: {saved_files} из {total_files}. "
+            f"Только в Telegram: {total_files - saved_files}\n"
             f"Его Игрушка: {toy_queue_size}; Таверна МО: {mo_queue_size}\n"
             f"Пауза: {'да' if paused else 'нет'}\n"
             f"Целевой chat_id: {target_chat_id or 'не задан'}\n"

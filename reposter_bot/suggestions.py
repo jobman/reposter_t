@@ -26,6 +26,7 @@ from aiogram.types import (
 from reposter_bot.config import Settings
 from reposter_bot.database import Database, MediaRecord, Suggestion
 from reposter_bot.filters import BotIdFilter
+from reposter_bot.storage import download_media
 
 logger = logging.getLogger(__name__)
 
@@ -180,12 +181,9 @@ async def download_suggestion_media(
     downloaded: list[MediaRecord] = []
     try:
         for position, media in enumerate(suggestion.media):
-            telegram_file = await bot.get_file(media.file_id)
-            if not telegram_file.file_path:
-                raise ValueError(f"Telegram did not return a path for media {position}")
-            suffix = Path(telegram_file.file_path).suffix[:12] or ".bin"
-            destination = target_dir / f"{position:02d}{suffix}"
-            await bot.download_file(telegram_file.file_path, destination=destination)
+            destination = await download_media(
+                bot, media.file_id, target_dir, f"{position:02d}", media.kind
+            )
             downloaded.append(
                 MediaRecord(
                     kind=media.kind,

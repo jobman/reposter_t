@@ -385,6 +385,14 @@ class Database:
         await cursor.close()
         return int(row["count"])
 
+    async def media_counts(self) -> tuple[int, int]:
+        async with self._connection().execute(
+            "SELECT count(*), count(m.local_path) FROM queue_media m "
+            "JOIN queue_items q ON q.id = m.item_id WHERE q.status = 'queued'"
+        ) as cursor:
+            row = await cursor.fetchone()
+            return int(row[0]), int(row[1])
+
     async def list_queue(self, limit: int = 20) -> list[dict[str, object]]:
         cursor = await self._connection().execute(
             """
@@ -405,11 +413,36 @@ class Database:
 
     async def remove_queued(self, item_id: int) -> bool:
         async with self._write_lock:
-            cursor = await self._connection().execute(
-                "DELETE FROM queue_items WHERE id = ? AND status = 'queued'", (item_id,)
-            )
-            await self._connection().commit()
-            return cursor.rowcount == 1
+            connection = self._connection()
+            try:
+                await connection.execute(
+                    "UPDATE suggestions SET queue_item_id = NULL WHERE queue_item_id = ? "
+                    "AND EXISTS (SELECT 1 FROM queue_items WHERE id = ? AND status = 'queued')",
+                    (item_id, item_id),
+                )
+                async with connection.execute(
+                    "SELECT local_path FROM queue_media WHERE item_id = ? "
+                    "AND local_path IS NOT NULL",
+                    (item_id,),
+                ) as cursor:
+                    paths = [Path(row[0]) for row in await cursor.fetchall()]
+                cursor = await connection.execute(
+                    "DELETE FROM queue_items WHERE id = ? AND status = 'queued'", (item_id,)
+                )
+                await connection.commit()
+            except Exception:
+                await connection.rollback()
+                raise
+            if cursor.rowcount:
+                for path in paths:
+                    path.unlink(missing_ok=True)
+                for parent in {path.parent for path in paths if path.parent.name.isdecimal()}:
+                    try:
+                        parent.rmdir()
+                    except OSError:
+                        pass
+                return True
+            return False
 
     async def create_suggestion(
         self,

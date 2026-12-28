@@ -121,13 +121,13 @@ async def scheduler_worker(
             else:
                 await database.mark_published(item.id)
                 await database.finish_slot(slot_key, "published", item.id)
+                cleanup_local_media(item)
                 for published_message in published_messages:
                     await database.save_channel_message(
                         published_message.chat.id,
                         published_message.message_id,
                         published_message.model_dump_json(exclude_none=True),
                     )
-                cleanup_local_media(item)
                 logger.info("Published queue item %s to chat %s", item.id, target_chat_id)
         except asyncio.CancelledError:
             raise

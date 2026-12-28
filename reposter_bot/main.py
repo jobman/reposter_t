@@ -13,6 +13,7 @@ from reposter_bot.config import Settings
 from reposter_bot.database import Database
 from reposter_bot.handlers import build_router
 from reposter_bot.publisher import Publisher
+from reposter_bot.storage import cache_worker
 from reposter_bot.suggestions import build_suggestion_router, suggestion_review_worker
 from reposter_bot.workers import album_worker, scheduler_worker
 
@@ -88,6 +89,7 @@ async def main() -> None:
         )
 
     workers = [
+        asyncio.create_task(cache_worker(settings.database_path, bot), name="queue-media-worker"),
         asyncio.create_task(album_worker(database, bot), name="album-worker"),
         asyncio.create_task(
             scheduler_worker(database, settings, publisher), name="scheduler-worker"

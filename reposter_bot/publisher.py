@@ -82,7 +82,7 @@ class Publisher:
 
     @staticmethod
     def _media_value(media: MediaRecord) -> str | FSInputFile:
-        if media.local_path:
+        if media.local_path and (not media.file_id or Path(media.local_path).is_file()):
             return FSInputFile(Path(media.local_path))
         return media.file_id
 
